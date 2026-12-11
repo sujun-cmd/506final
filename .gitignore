@@ -1,0 +1,22 @@
+# Local source data and derived objects
+data/raw/
+data/processed/
+# Downloaded reference copies; source manifest preserves URLs
+docs/
+# R and Quarto temporary files
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+.Rlib/
+.quarto/
+*_cache/
+*_files/
+.DS_Store
+*.part
+
+/.quarto/
+# Private review copies and working notes (not course submission files)
+/review/
+/AI_HANDOFF.md
+/steps.md
