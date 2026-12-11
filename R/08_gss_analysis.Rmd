@@ -1,0 +1,758 @@
+---
+title: "GSS Job Satisfaction: Main and Extended Analyses"
+author: "Jun Su"
+output:
+  github_document:
+    toc: true
+    toc_depth: 2
+---
+
+The main analysis is 1990–2018. The extended analysis is 1990–2024 and includes 2021, 2022, and 2024. Both use the same variables and model. 
+
+## 1. Setting up
+
+This section sets the project path, loads the needed R packages, and lists the two time windows and three age groups. 'here::here()' lets R find the project root from "506final.Rproj".
+
+```{r}
+root_dir <- here::here()
+.libPaths(c(file.path(root_dir, ".Rlib"), .libPaths()))
+
+library(haven)
+library(dplyr)
+library(survey)
+library(ggplot2)
+
+options(survey.lonely.psu = "fail", survey.adjust.domain.lonely = FALSE) # Set handling of lonely PSUs 
+
+primary_years <- c(
+  1990, 1991, 1993, 1994, 1996, 1998, 2000, 2002,
+  2004, 2006, 2008, 2010, 2012, 2014, 2016, 2018
+) # Years that are recorded and used for primary analysis 
+
+extended_years <- c(primary_years, 2021, 2022, 2024) # Extended years
+age_levels <- c("25-34", "35-49", "50-64")
+pair_names <- c(
+  "(35-49) - (25-34)",
+  "(50-64) - (25-34)",
+  "(50-64) - (35-49)"
+)
+```
+
+## 2. Read raw data
+
+
+
+```{r}
+#Reads the 10 variables needed for the analysis
+
+needed_columns <- c(
+  "year", "age", "wrkstat", "satjob", "sex", "educ", "wtssps",
+  "vstrat", "vpsu", "spaneng"
+)
+
+gss <- read_dta(
+  file.path(root_dir, "data/raw/gss7224_r3a.dta"),
+  col_select = tidyselect::all_of(needed_columns)
+)
+
+gss <- gss[gss$year %in% extended_years, ]
+```
+
+## 3. Create analysis variables and samples
+
+The main outcome combines SATJOB codes 1 and 2 as "satisfied" and uses codes 3 and 4 as the comparison group. The "very satisfied" check uses only code 1. The target sample includes full-time or part-time workers aged 25–64. 
+
+```{r}
+gss <- gss %>%
+  mutate(
+    year = as.integer(year),
+    age_group = factor(
+      case_when(
+        age %in% 25:34 ~ "25-34",
+        age %in% 35:49 ~ "35-49",
+        age %in% 50:64 ~ "50-64",
+        TRUE ~ NA_character_
+      ),
+      levels = age_levels
+    ),
+    satisfied = case_when(
+      satjob %in% 1:2 ~ 1,
+      satjob %in% 3:4 ~ 0,
+      TRUE ~ NA_integer_
+    ),
+    very_satisfied = if_else(
+      is.na(satjob),
+      NA_integer_,
+      as.integer(satjob == 1)
+    ),
+    sex_factor = factor(as.integer(sex), levels = 1:2, labels = c("Male", "Female")),
+    educ_years = if_else(educ %in% 0:20, as.numeric(educ), NA_real_), # The label for 20 is "8 + yrs of college," which is the highest, open-ended category.
+    sample_tgt = !is.na(age_group) & wrkstat %in% 1:2,
+    sample_descri = sample_tgt & !is.na(satisfied),
+    sample_md = sample_descri & !is.na(sex_factor) & !is.na(educ_years),
+    sample_eng = sample_md & spaneng %in% 1,
+    stratum_design = as.integer(vstrat),
+    psu_design = as.integer(vpsu),
+    weight_main = as.numeric(wtssps)
+  )
+
+```
+
+## 4. Handle single PSU
+
+In the selected data, 1993 VSTRAT 1285 has only one PSU, So we merged it with nearby 1284 and relabels the two PSUs. 
+
+```{r}
+previous_stratum <- gss$year == 1993 & gss$vstrat == 1284
+singleton_rows <- gss$year == 1993 & gss$vstrat == 1285
+gss$psu_design[previous_stratum] <- 1
+gss$stratum_design[singleton_rows] <- 1284
+gss$psu_design[singleton_rows] <- 2
+```
+
+## 5. Build survey design
+
+When survey years are pooled, their raw sample sizes differ. We scale each year's weight to 100. 
+
+```{r}
+#' make an equal-wave design
+#'
+#' rescale to 100, ensure that the sum of the weights for each year is equal
+#' keep the selected sample
+#'
+#' @param data input data frame
+#' @param years survey years
+#' @param sample_column sample flag name
+#'
+#' @return a survey design
+make_equal_wave_design <- function(data, years, sample_column) {
+  window_data <- data[data$year %in% years, ]
+  window_data$year_factor <- factor(window_data$year, levels = years)
+  
+  keep <- window_data[[sample_column]]
+  weight_total <- tapply(window_data$weight_main[keep], window_data$year[keep], sum)
+  scale_by_year <- 100 / weight_total
+  window_data$pooled_weight <- window_data$weight_main * as.numeric(scale_by_year[as.character(window_data$year)])
+
+  parent_design <- svydesign(
+    ids = ~psu_design,
+    strata = ~stratum_design,
+    weights = ~pooled_weight,
+    data = window_data,
+    nest = TRUE
+  )
+
+  parent_design[keep, ]
+}
+
+primary_design <- make_equal_wave_design(gss, primary_years, "sample_md")
+primary_eng_design <- make_equal_wave_design(gss, primary_years, "sample_eng")
+extended_design <- make_equal_wave_design(gss, extended_years, "sample_md")
+extended_eng_design <- make_equal_wave_design(gss, extended_years, "sample_eng")
+```
+
+The two windows use the sex and education distribution of their own main model samples. 'q' is the equal-wave weight share of each sex-and-education combination in that window.
+
+```{r}
+primary_refr <- primary_design$variables %>%
+  select(sex_factor, educ_years)
+primary_refr$q <- as.numeric(weights(primary_design)) / sum(weights(primary_design))
+primary_refr <- primary_refr %>%
+  group_by(sex_factor, educ_years) %>%
+  summarise(q = sum(q), .groups = "drop")
+
+extended_refr <- extended_design$variables %>%
+  select(sex_factor, educ_years)
+extended_refr$q <- as.numeric(weights(extended_design)) / sum(weights(extended_design))
+extended_refr <- extended_refr %>%
+  group_by(sex_factor, educ_years) %>%
+  summarise(q = sum(q), .groups = "drop")
+```
+
+## 6. Calculate descriptive proportions and make the report figure
+
+Descriptive proportions use the original WTSSPS weights and the full parent design. This code calculates 16 main-window years * 3 age groups = 48 cells.
+
+```{r}
+descri_parent <- svydesign(
+  ids = ~psu_design,
+  strata = ~stratum_design,
+  weights = ~weight_main,
+  data = gss,
+  nest = TRUE
+)
+descri_design <- descri_parent[gss$sample_descri, ]
+
+primary_description_grid <- expand.grid(
+  age_group = age_levels,
+  year = primary_years,
+  stringsAsFactors = FALSE
+)
+descri_rows <- vector("list", nrow(primary_description_grid))
+
+for (i in seq_len(nrow(primary_description_grid))) {
+  keep_cell <- descri_design$variables$year == primary_description_grid$year[i] &
+    as.character(descri_design$variables$age_group) == primary_description_grid$age_group[i]
+  cell_design <- descri_design[keep_cell, ]
+
+  estimate <- svyciprop(
+    ~satisfied,
+    cell_design,
+    method = "xlogit",
+    df = degf(cell_design)
+  )
+
+  interval <- as.numeric(confint(estimate))
+  descri_rows[[i]] <- data.frame(
+    year = primary_description_grid$year[i],
+    age_group = primary_description_grid$age_group[i],
+    weighted_proportion = as.numeric(coef(estimate)),
+    ci_low = interval[1],
+    ci_high = interval[2]
+  )
+}
+
+descri <- bind_rows(descri_rows)
+```
+
+```{r, fig.width=6.45, fig.height=3.15}
+figure_1 <- ggplot(
+  descri,
+  aes(
+    x = year,
+    y = weighted_proportion,
+    color = age_group,
+    group = age_group
+  )
+) +
+  geom_ribbon(
+    aes(ymin = ci_low, ymax = ci_high, fill = age_group),
+    alpha = 0.15,
+    color = NA,
+    show.legend = FALSE
+  ) +
+  geom_line() +
+  geom_point() +
+  labs(
+    x = "Survey year",
+    y = "Very or moderately satisfied",
+    color = "Age group"
+  )
+
+figure_path <- file.path(root_dir, "figures/figure1_report_primary_1990_2018.png")
+dir.create(dirname(figure_path), recursive = TRUE, showWarnings = FALSE)
+ggsave(figure_path, figure_1, width = 6.45, height = 3.15)
+
+figure_1
+```
+
+## 7. Define report time comparisons
+
+The main window compares 1990 to 2018. The extended window compares 2018 to 2021 / 2018 to 2024. The 6 age-group change differences use one Holm adjustment family. In the matrices, -1 is the starting year and 1 is the ending year.
+
+```{r}
+primary_grid <- expand.grid(
+  age_group = age_levels,
+  year = primary_years,
+  stringsAsFactors = FALSE
+)
+extended_grid <- expand.grid(
+  age_group = age_levels,
+  year = extended_years,
+  stringsAsFactors = FALSE
+)
+primary_within_L <- matrix(0, nrow = 3, ncol = nrow(primary_grid))
+for (age_number in seq_along(age_levels)) {
+  primary_within_L[
+    age_number,
+    primary_grid$year == 1990 & primary_grid$age_group == age_levels[age_number]
+  ] <- -1
+  primary_within_L[
+    age_number,
+    primary_grid$year == 2018 & primary_grid$age_group == age_levels[age_number]
+  ] <- 1
+}
+
+age_diff_matrix <- rbind(
+  c(-1, 1, 0),
+  c(-1, 0, 1),
+  c(0, -1, 1)
+)
+primary_betw_L <- age_diff_matrix %*% primary_within_L
+
+primary_within_lab <- data.frame(
+  start_year = 1990,
+  end_year = 2018,
+  comparison = age_levels,
+  family = "Original secondary: 3 in-group endpoint changes"
+)
+primary_betw_lab <- data.frame(
+  start_year = 1990,
+  end_year = 2018,
+  comparison = pair_names,
+  family = "Original primary: 3 between-group endpoint change differences"
+)
+
+extended_periods <- data.frame(
+  start_year = c(2018, 2018),
+  end_year = c(2021, 2024)
+)
+
+extended_within_L <- matrix(0, nrow = 6, ncol = nrow(extended_grid))
+extended_within_lab <- vector("list", nrow(extended_periods))
+extended_betw_lab <- vector("list", nrow(extended_periods))
+
+for (period_number in seq_len(nrow(extended_periods))) {
+  rows <- (period_number - 1) * 3 + seq_along(age_levels)
+
+  for (age_number in seq_along(age_levels)) {
+    extended_within_L[
+      rows[age_number],
+      extended_grid$year == extended_periods$start_year[period_number] &
+        extended_grid$age_group == age_levels[age_number]
+    ] <- -1
+    extended_within_L[
+      rows[age_number],
+      extended_grid$year == extended_periods$end_year[period_number] &
+        extended_grid$age_group == age_levels[age_number]
+    ] <- 1
+  }
+
+  extended_within_lab[[period_number]] <- data.frame(
+    start_year = extended_periods$start_year[period_number],
+    end_year = extended_periods$end_year[period_number],
+    comparison = age_levels,
+    family = "Recent primary"
+  )
+  extended_betw_lab[[period_number]] <- data.frame(
+    start_year = extended_periods$start_year[period_number],
+    end_year = extended_periods$end_year[period_number],
+    comparison = pair_names,
+    family = "Recent primary"
+  )
+}
+
+extended_betw_L <- rbind(
+  age_diff_matrix %*% extended_within_L[1:3, , drop = FALSE],
+  age_diff_matrix %*% extended_within_L[4:6, , drop = FALSE]
+)
+extended_within_lab <- bind_rows(extended_within_lab)
+extended_betw_lab <- bind_rows(extended_betw_lab)
+```
+
+## 8. Fit models and calculate adjusted probabilities
+
+'contrast_table()' changes probability differences to percentage points and uses Holm adjustment within the given comparison family.
+
+```{r}
+#' make a contrast table
+#'
+#' compute percentage-point changes
+#' adjust p-values by Holm
+#'
+#' @param L contrast matrix
+#' @param labels comparison labels
+#' @param prob standardized prob
+#' @param cov prob cov matrix
+#' @param dof model degrees of freedom
+#'
+#' @return a contrast data frame
+
+contrast_table <- function(L, labels, prob, cov, dof) {
+  change <- drop(L %*% prob)
+  se <- sqrt(diag(L %*% cov %*% t(L)))
+  p_value <- 2 * pt(
+    abs(change / se),
+    dof,
+    lower.tail = FALSE
+  )
+
+  result <- cbind(
+    labels,
+    data.frame(
+      estimate_pp = 100 * change,
+      se_pp = 100 * se,
+      ci_low_pp = 100 * (change - qt(0.975, dof) * se),
+      ci_high_pp = 100 * (change + qt(0.975, dof) * se),
+      p_unadjusted = p_value,
+      df = dof
+    )
+  )
+
+  result$p_holm <- ave(
+    result$p_unadjusted,
+    result$family,
+    FUN = function(x) p.adjust(x, method = "holm")
+  )
+  
+  result
+}
+```
+
+'analyze_model()' does the repeated model fitting, joint test, standardized probabilities, and delta-method standard errors
+
+```{r}
+#' fit one survey model
+#'
+#' fit an age-year interaction
+#' compute adjusted changes and tests
+#'
+#' @param design survey design object
+#' @param outcome binary outcome name
+#' @param years survey-year levels
+#' @param pred_grid predict cells
+#' @param refr_grid reference sex-education weights
+#' @param within_L within-group contrasts
+#' @param within_lab within-group labels
+#' @param betw_L between-group contrasts
+#' @param betw_lab between-group labels
+#' @param window analysis window label
+#' @param variant variant label
+#' @param add_recent_test add recent-period test
+#'
+#' @return 3 result tables
+
+analyze_model <- function(design,outcome,years,pred_grid,refr_grid,within_L,within_lab,betw_L,betw_lab,window,variant,
+                          add_recent_test = FALSE) {
+
+  model_formula <- as.formula(
+    paste(outcome, "~ age_group * year_factor + sex_factor + educ_years")
+  )
+
+  fit <- svyglm(
+    model_formula,
+    design = design,
+    family = quasibinomial(),
+    na.action = na.fail
+  )
+
+  full_test <- regTermTest(
+    fit,
+    ~age_group:year_factor,
+    method = "Wald",
+    df = fit$df.residual
+  )
+
+  tests <- data.frame(
+    test = paste("Full", window, "interaction"),
+    F_statistic = as.numeric(full_test$Ftest),
+    numerat_df = full_test$df,
+    denom_df = full_test$ddf,
+    p_value = as.numeric(full_test$p)
+  )
+
+  #' Make one model row
+  #'
+  #' Build a recent-period row
+  #'
+  #' @param age_value age-group label
+  #' @param year_value survey year
+  #'
+  #' @return a matrix
+  make_model_row <- function(age_value, year_value) {
+    new_data <- data.frame(
+      age_group = factor(age_value, levels = age_levels),
+      year_factor = factor(year_value, levels = years),
+      sex_factor = factor("Male", levels = c("Male", "Female")),
+      educ_years = 0
+    )
+
+    model.matrix(
+      delete.response(terms(fit)),
+      new_data,
+      contrasts.arg = fit$contrasts,
+      xlev = fit$xlevels
+    )[, names(coef(fit)), drop = FALSE]
+  }
+
+  if (add_recent_test) {
+    recent_years <- c(2021, 2022, 2024)
+    recent_L <- matrix(0, nrow = 6, ncol = length(coef(fit)))
+    row_number <- 1
+
+    for (recent_year in recent_years) {
+      for (age_value in age_levels[-1]) {
+        # Difference in age-group gaps: recent year -- 2018.
+        recent_L[row_number, ] <-
+          make_model_row(age_value, recent_year) -
+          make_model_row(age_levels[1], recent_year) -
+          make_model_row(age_value, 2018) +
+          make_model_row(age_levels[1], 2018)
+        row_number <- row_number + 1
+      }
+    }
+
+    recent_effect <- drop(recent_L %*% coef(fit))
+    recent_cov <- recent_L %*% vcov(fit) %*% t(recent_L)
+    recent_df <- qr(recent_L)$rank
+    recent_F <- as.numeric(
+      crossprod(recent_effect, solve(recent_cov, recent_effect)) / recent_df
+    )
+
+    tests <- rbind(
+      tests,
+      data.frame(
+        test = "Recent interaction: 2018 vs 2021-2024",
+        F_statistic = recent_F,
+        numerat_df = recent_df,
+        denom_df = fit$df.residual,
+        p_value = pf(recent_F, recent_df, fit$df.residual, lower.tail = FALSE)
+      )
+    )
+  }
+
+  prob <- numeric(nrow(pred_grid))
+  # The gradient carries coefficient uncertainty into adjusted prob.
+  gradient <- matrix(0, nrow(pred_grid), length(coef(fit)))
+
+  for (i in seq_len(nrow(pred_grid))) {
+    new_data <- refr_grid
+    new_data$age_group <- factor(
+      rep(pred_grid$age_group[i], nrow(new_data)),
+      levels = age_levels
+    )
+    new_data$year_factor <- factor(
+      rep(pred_grid$year[i], nrow(new_data)),
+      levels = years
+    )
+
+    X <- model.matrix(
+      delete.response(terms(fit)),
+      new_data,
+      contrasts.arg = fit$contrasts,
+      xlev = fit$xlevels
+    )[, names(coef(fit)), drop = FALSE]
+
+    id_prob <- plogis(drop(X %*% coef(fit))) # Probability for each individual
+    prob[i] <- sum(refr_grid$q * id_prob)
+    gradient[i, ] <- colSums(
+      X * as.numeric(refr_grid$q * id_prob * (1 - id_prob))
+    )
+  }
+
+  prob_cov <- gradient %*% vcov(fit) %*% t(gradient)
+
+  within_changes <- contrast_table(
+    within_L,
+    within_lab,
+    prob,
+    prob_cov,
+    fit$df.residual
+  )
+  betw_changes <- contrast_table(
+    betw_L,
+    betw_lab,
+    prob,
+    prob_cov,
+    fit$df.residual
+  )
+
+  tests$variant <- variant
+  tests$window <- window
+  tests$outcome <- outcome
+  within_changes$variant <- variant
+  within_changes$window <- window
+  within_changes$outcome <- outcome
+  betw_changes$variant <- variant
+  betw_changes$window <- window
+  betw_changes$outcome <- outcome
+
+  list(
+    tests = tests,
+    within = within_changes,
+    between = betw_changes
+  )
+}
+```
+
+## 9. Run the 1990–2018 main analysis
+
+The following models are the main result, the "very satisfied" outcome, and English interviews only. 
+
+```{r}
+primary_main <- analyze_model(
+  design = primary_design,
+  outcome = "satisfied",
+  years = primary_years,
+  pred_grid = primary_grid,
+  refr_grid = primary_refr,
+  within_L = primary_within_L,
+  within_lab = primary_within_lab,
+  betw_L = primary_betw_L,
+  betw_lab = primary_betw_lab,
+  window = "1990-2018",
+  variant = "Main: WTSSPS, sex and education"
+)
+
+primary_very <- analyze_model(
+  design = primary_design,
+  outcome = "very_satisfied",
+  years = primary_years,
+  pred_grid = primary_grid,
+  refr_grid = primary_refr,
+  within_L = primary_within_L,
+  within_lab = primary_within_lab,
+  betw_L = primary_betw_L,
+  betw_lab = primary_betw_lab,
+  window = "1990-2018",
+  variant = "Sensitivity: very satisfied"
+)
+
+primary_eng <- analyze_model(
+  design = primary_eng_design,
+  outcome = "satisfied",
+  years = primary_years,
+  pred_grid = primary_grid,
+  refr_grid = primary_refr,
+  within_L = primary_within_L,
+  within_lab = primary_within_lab,
+  betw_L = primary_betw_L,
+  betw_lab = primary_betw_lab,
+  window = "1990-2018",
+  variant = "Sensitivity: English interviews"
+)
+```
+
+## 10. Run the 1990–2024 extended analysis
+
+The extended window runs the same three models. 
+
+```{r}
+extended_main <- analyze_model(
+  design = extended_design,
+  outcome = "satisfied",
+  years = extended_years,
+  pred_grid = extended_grid,
+  refr_grid = extended_refr,
+  within_L = extended_within_L,
+  within_lab = extended_within_lab,
+  betw_L = extended_betw_L,
+  betw_lab = extended_betw_lab,
+  window = "1990-2024",
+  variant = "Main: WTSSPS, sex and education",
+  add_recent_test = TRUE
+)
+
+extended_very <- analyze_model(
+  design = extended_design,
+  outcome = "very_satisfied",
+  years = extended_years,
+  pred_grid = extended_grid,
+  refr_grid = extended_refr,
+  within_L = extended_within_L,
+  within_lab = extended_within_lab,
+  betw_L = extended_betw_L,
+  betw_lab = extended_betw_lab,
+  window = "1990-2024",
+  variant = "Sensitivity: very satisfied",
+  add_recent_test = TRUE
+)
+
+extended_eng <- analyze_model(
+  design = extended_eng_design,
+  outcome = "satisfied",
+  years = extended_years,
+  pred_grid = extended_grid,
+  refr_grid = extended_refr,
+  within_L = extended_within_L,
+  within_lab = extended_within_lab,
+  betw_L = extended_betw_L,
+  betw_lab = extended_betw_lab,
+  window = "1990-2024",
+  variant = "Sensitivity: Interviews in English",
+  add_recent_test = TRUE
+)
+```
+
+## 11. Combine and save report results
+
+
+
+```{r}
+joint_tests <- bind_rows(
+  primary_main$tests,
+  primary_very$tests,
+  primary_eng$tests,
+  extended_main$tests,
+  extended_eng$tests,
+  extended_very$tests
+)
+
+within_group_changes <- bind_rows(
+  primary_main$within,
+  primary_very$within,
+  primary_eng$within,
+  extended_main$within,
+  extended_eng$within,
+  extended_very$within
+)
+
+betw_group_change_diffs <- bind_rows(
+  primary_main$between,
+  primary_very$between,
+  primary_eng$between,
+  extended_main$between,
+  extended_eng$between,
+  extended_very$between
+)
+
+primary_data <- gss[gss$year %in% primary_years, ]
+sample_audit_1990_2018 <- primary_data %>%
+  group_by(year) %>%
+  summarise(
+    n_all = n(),
+    n_target = sum(sample_tgt),
+    n_descri = sum(sample_descri),
+    n_model = sum(sample_md),
+    n_model_eng = sum(sample_eng),
+    .groups = "drop"
+  )
+
+result_dir <- file.path(root_dir, "tables/step8_supplementary")
+dir.create(result_dir, recursive = TRUE, showWarnings = FALSE)
+
+results_to_save <- list(
+  joint_tests = joint_tests,
+  within_group_changes = within_group_changes,
+  betw_group_change_diffs = betw_group_change_diffs,
+  sample_audit_1990_2018 = sample_audit_1990_2018
+)
+
+for (table_name in names(results_to_save)) {
+  write.csv(
+    results_to_save[[table_name]],
+    file.path(result_dir, paste0(table_name, ".csv")),
+    row.names = FALSE
+  )
+}
+```
+
+## 12. Key results
+
+
+```{r}
+primary_summary <- betw_group_change_diffs %>%
+  filter(
+    window == "1990-2018",
+    variant == "Main: WTSSPS, sex and education"
+  ) %>%
+  select(comparison, estimate_pp, ci_low_pp, ci_high_pp, p_holm)
+
+knitr::kable(
+  primary_summary,
+  digits = 3,
+  caption = "1990–2018: Differences in changes across age groups"
+)
+```
+
+```{r}
+extension_summary <- joint_tests %>%
+  filter(window == "1990-2024") %>%
+  select(variant, test, F_statistic, numerat_df, denom_df, p_value)
+
+knitr::kable(
+  extension_summary,
+  digits = 3,
+  caption = "1990–2024: Overall and recent interaction tests"
+)
+```
